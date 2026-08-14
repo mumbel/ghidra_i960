@@ -35,10 +35,23 @@
     <!-- <register name="g10" /> -->
     <!-- <register name="g11" /> -->
     <!-- Up to 12 parameters can be passed by value -->
-    <register name="g12" />
-    <register name="g13" />
-    <register name="g14" />
-    <register name="fp" />
+    <!-- g12 and g13 are NOT global either: they are ordinary caller-saved
+         scratch and the compiler uses them as plain temporaries.  Declaring
+         them global made a temporary surface in the output as a global
+         variable, e.g. "g13 = param_2 + -1;" in the middle of a loop that
+         otherwise decompiles cleanly.  Both are listed in killedbycall. -->
+    <!-- <register name="g12" /> -->
+    <!-- <register name="g13" /> -->
+    <!-- g14 is deliberately NOT global: the ABI keeps it 0 in normal code
+         (see gcc960 startup "compiler expects g14 = 0") and uses it as the
+         return address for bal-called leaf procedures. Declaring it global
+         made stores of a zeroed g14 decompile as "*addr = g14;" instead of
+         "*addr = 0;". -->
+    <!-- fp is the frame pointer, restored from pfp by the register-window
+         return.  As a global, that epilogue restore was emitted as a visible
+         assignment ("fp = unaff_pfp;") at every return point.  It is declared
+         unaffected in the prototypes, which is what the decompiler needs. -->
+    <!-- <register name="fp" /> -->
     <register name="pc" />
     <register name="ac" />
     <register name="tc" />
@@ -115,6 +128,89 @@
         <register name="r14"/>
         <register name="r15"/>
       </unaffected>
+      <killedbycall>
+        <register name="g0"/>
+        <register name="g1"/>
+        <register name="g2"/>
+        <register name="g3"/>
+        <register name="g4"/>
+        <register name="g5"/>
+        <register name="g6"/>
+        <register name="g7"/>
+        <register name="g8"/>
+        <register name="g9"/>
+        <register name="g10"/>
+        <register name="g11"/>
+        <register name="g12"/>
+        <register name="g13"/>
+        <register name="g14"/>
+      </killedbycall>
     </prototype>
   </default_proto>
+
+  <!-- Leaf procedures reached by "bal"/"balx".  These do NOT switch the
+       register window: the return address arrives in g14 and the callee
+       returns with "bx (gN)" rather than "ret".  gcc emits these as a second
+       entry point named <func>.lf alongside the normal entry, e.g.
+
+           int_pow:      lda  .Lret,g14      # normal entry seeds g14
+                         mov  g14,g2
+           int_pow.lf:   ...                 # bal callers land here
+                         bx   (g2)
+
+       Without this prototype the "bx (gN)" return is not recognised as a
+       return at all, so leaf functions run together with their neighbours.
+       Because no window switch occurs, the local registers r3-r15 belong to
+       the CALLER and are not automatically preserved, so they are not listed
+       as unaffected here. -->
+  <prototype name="__leaf" extrapop="0" stackshift="0">
+    <returnaddress>
+      <register name="g14"/>
+    </returnaddress>
+    <input>
+      <pentry minsize="1" maxsize="4"><register name="g0"/></pentry>
+      <pentry minsize="1" maxsize="4"><register name="g1"/></pentry>
+      <pentry minsize="1" maxsize="4"><register name="g2"/></pentry>
+      <pentry minsize="1" maxsize="4"><register name="g3"/></pentry>
+      <pentry minsize="1" maxsize="4"><register name="g4"/></pentry>
+      <pentry minsize="1" maxsize="4"><register name="g5"/></pentry>
+      <pentry minsize="1" maxsize="4"><register name="g6"/></pentry>
+      <pentry minsize="1" maxsize="4"><register name="g7"/></pentry>
+      <pentry minsize="1" maxsize="4"><register name="g8"/></pentry>
+      <pentry minsize="1" maxsize="4"><register name="g9"/></pentry>
+      <pentry minsize="1" maxsize="4"><register name="g10"/></pentry>
+      <pentry minsize="1" maxsize="4"><register name="g11"/></pentry>
+    </input>
+    <output>
+      <pentry minsize="1" maxsize="4">
+        <register name="g0"/>
+      </pentry>
+      <pentry minsize="5" maxsize="8">
+        <addr space="join" piece1="g1" piece2="g0" />
+      </pentry>
+    </output>
+    <unaffected>
+      <register name="sp"/>
+      <register name="fp"/>
+      <register name="pfp"/>
+      <register name="rip"/>
+    </unaffected>
+    <killedbycall>
+      <register name="g0"/>
+      <register name="g1"/>
+      <register name="g2"/>
+      <register name="g3"/>
+      <register name="g4"/>
+      <register name="g5"/>
+      <register name="g6"/>
+      <register name="g7"/>
+      <register name="g8"/>
+      <register name="g9"/>
+      <register name="g10"/>
+      <register name="g11"/>
+      <register name="g12"/>
+      <register name="g13"/>
+      <register name="g14"/>
+    </killedbycall>
+  </prototype>
 </compiler_spec>
