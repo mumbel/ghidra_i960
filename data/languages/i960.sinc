@@ -544,10 +544,15 @@ define pcodeop fault;
 
 
 # bal
+# Branch-and-link is the leaf-procedure call (see the __leaf prototype in
+# i960.cspec): the callee returns through the link register, normally with
+# "bx (g14)".  Modeled as a call, not a goto — a goto has no fall-through, so
+# the disassembler abandoned the (always real) code after every bal, and
+# downstream analyzers then planted data in those holes.
 :bal disp0223 is op2431=0xb & op0000=0x0 & disp0223
 {
 	g14 = inst_next;
-	goto disp0223;
+	call disp0223;
 }
 
 
@@ -556,7 +561,7 @@ define pcodeop fault;
 {
 	local ea:4 = efa;
 	reg1923 = inst_next;
-	goto [ea];
+	call [ea];
 }
 
 
@@ -601,6 +606,11 @@ define pcodeop fault;
 
 
 # bx
+# Deliberately a computed goto even for "bx (g14)": hand-written code uses
+# "lda target,g14; bx (g14)" as a plain long jump, and switch analysis must
+# stay able to resolve those.  Leaf-procedure returns through g14 are instead
+# recognized at the function level by the __leaf prototype in i960.cspec
+# (returnaddress = g14).
 :bx efa is ( op2431=0x84 ) ... & efa
 {
 	goto [efa];
