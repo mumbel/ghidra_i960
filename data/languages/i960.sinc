@@ -27,6 +27,16 @@ define register offset=0x300 size=10 [ fp0 fp1 fp2 fp3 ];
 
 define register offset=0x200 size=4 [ pc ac ip tc ];
 
+# Condition code as three standalone one-byte flags rather than bits inside
+# ac.  Writing ac[n,1] forces a read-modify-write of the whole 4-byte
+# register, which the decompiler cannot see through: every comparison came
+# out as "ac = ac & 0xfffffff8 | (uint)(a < b) << 2 | ..." and the following
+# branch tested bits of that word instead of the comparison.  Separate flag
+# registers (as x86 does with ZF/CF/...) let the decompiler fold a compare
+# and its branch back into "if (a == b)".  modac still packs/unpacks them so
+# the architectural ac stays correct.
+define register offset=0x210 size=1 [ ccG ccE ccL ];
+
 
 # PFP return status
 # 000 - local/super call from super, local return
@@ -158,21 +168,21 @@ attach variables [ freg0004 freg1418 freg1923 ]
 
 
 macro f_cmp_set_ac(v0, v1) {
-	ac[2,1] = v0 f< v1;
-	ac[1,1] = v0 f== v1;
-	ac[0,1] = v0 f> v1;
+	ccL = v0 f< v1;
+	ccE = v0 f== v1;
+	ccG = v0 f> v1;
 }
 
 macro s_cmp_set_ac(v0, v1) {
-	ac[2,1] = v0 s< v1;
-	ac[1,1] = v0 == v1;
-	ac[0,1] = v0 s> v1;
+	ccL = v0 s< v1;
+	ccE = v0 == v1;
+	ccG = v0 s> v1;
 }
 
 macro cmp_set_ac(v0, v1) {
-	ac[2,1] = v0 <  v1;
-	ac[1,1] = v0 == v1;
-	ac[0,1] = v0 >  v1;
+	ccL = v0 <  v1;
+	ccE = v0 == v1;
+	ccG = v0 >  v1;
 }
 
 #TODO  does it make sense to make macros for 4-byte?
@@ -368,12 +378,12 @@ disp0223: reloc is sop0223 [ reloc = ((sop0223 << 2) + inst_start) & 0xfffffffc;
 
 # conditions
 cc: "no" is op2426=0 { local tmp:1 = 0; export tmp; }
-cc: "g"  is op2426=1 { local tmp:1 = (ac[0,1] == 1); export tmp; }
-cc: "e"  is op2426=2 { local tmp:1 = (ac[1,1] == 1); export tmp; }
-cc: "ge" is op2426=3 { local tmp:1 = ((ac[0,1] | ac[1,1]) == 1); export tmp; }
-cc: "l"  is op2426=4 { local tmp:1 = (ac[2,1] == 1); export tmp; }
-cc: "ne" is op2426=5 { local tmp:1 = ((ac[0,1] | ac[2,1]) == 1); export tmp; }
-cc: "le" is op2426=6 { local tmp:1 = ((ac[1,1] | ac[2,1]) == 1); export tmp; }
+cc: "g"  is op2426=1 { local tmp:1 = (ccG == 1); export tmp; }
+cc: "e"  is op2426=2 { local tmp:1 = (ccE == 1); export tmp; }
+cc: "ge" is op2426=3 { local tmp:1 = ((ccG | ccE) == 1); export tmp; }
+cc: "l"  is op2426=4 { local tmp:1 = (ccL == 1); export tmp; }
+cc: "ne" is op2426=5 { local tmp:1 = ((ccG | ccL) == 1); export tmp; }
+cc: "le" is op2426=6 { local tmp:1 = ((ccE | ccL) == 1); export tmp; }
 cc: "o"  is op2426=7 { local tmp:1 = 1; export tmp; }
 
 
@@ -393,10 +403,13 @@ define pcodeop fault;
 # addc
 :addc regS1, regS2, regSD is op2431=0x5b & op0710=0x0 & regS1 & regS2 & regSD
 {
-	local tmp:5 = zext(regS1) + zext(regS2) + zext(ac[1,1]);
-	ac[0,3] = 0;
-	ac[0,1] = (regS1[31,1] == regS2[31,1]) & (regS2[31,1] != tmp[31,1]);
-	ac[1,1] = tmp[32,1];
+	# ccE is the carry here, not "equal": the i960 reuses condition-code bit 1
+	# as the carry in addc/subc.  A separate ccC name would need a bitrange,
+	# which reintroduces read-modify-write masking, so the bit keeps one name.
+	local tmp:5 = zext(regS1) + zext(regS2) + zext(ccE);
+	ccG = 0; ccE = 0; ccL = 0;
+	ccG = (regS1[31,1] == regS2[31,1]) & (regS2[31,1] != tmp[31,1]);
+	ccE = tmp[32,1];
 	regSD = tmp:4;
 }
 
@@ -468,7 +481,7 @@ define pcodeop fault;
 	local tmp0:4 = regS2 & ~bitpos;
 	local tmp1:4 = regS2 | bitpos;
 	regSD = tmp1;
-	if (ac[1,1]) goto inst_next;
+	if (ccE) goto inst_next;
 	regSD = tmp0;
 }
 
@@ -531,10 +544,15 @@ define pcodeop fault;
 
 
 # bal
+# Branch-and-link is the leaf-procedure call (see the __leaf prototype in
+# i960.cspec): the callee returns through the link register, normally with
+# "bx (g14)".  Modeled as a call, not a goto — a goto has no fall-through, so
+# the disassembler abandoned the (always real) code after every bal, and
+# downstream analyzers then planted data in those holes.
 :bal disp0223 is op2431=0xb & op0000=0x0 & disp0223
 {
 	g14 = inst_next;
-	goto disp0223;
+	call disp0223;
 }
 
 
@@ -543,25 +561,25 @@ define pcodeop fault;
 {
 	local ea:4 = efa;
 	reg1923 = inst_next;
-	goto [ea];
+	call [ea];
 }
 
 
 # bbc
 :bbc cobrS1, cobrS2, disp0212 is op2431=0x30 & cobrS1 & cobrS2 & disp0212
 {
-	ac[0,3] = 2;
+	ccG = 0; ccE = 1; ccL = 0;
 	if (((1<<cobrS1) & cobrS2) != 0) goto disp0212;
-	ac[1,1] = 0;
+	ccE = 0;
 }
 
 
 # bbs
 :bbs cobrS1, cobrS2, disp0212 is op2431=0x37 & cobrS1 & cobrS2 & disp0212
 {
-	ac[0,3] = 2;
+	ccG = 0; ccE = 1; ccL = 0;
 	if (((1<<cobrS1) & cobrS2) == 0) goto disp0212;
-	ac[1,1] = 0;
+	ccE = 0;
 }
 
 
@@ -588,6 +606,11 @@ define pcodeop fault;
 
 
 # bx
+# Deliberately a computed goto even for "bx (g14)": hand-written code uses
+# "lda target,g14; bx (g14)" as a plain long jump, and switch analysis must
+# stay able to resolve those.  Leaf-procedure returns through g14 are instead
+# recognized at the function level by the __leaf prototype in i960.cspec
+# (returnaddress = g14).
 :bx efa is ( op2431=0x84 ) ... & efa
 {
 	goto [efa];
@@ -663,8 +686,8 @@ macro dealloc_register_set() {
 # chkbit
 :chkbit regS1, regS2 is op2431=0x5a & op0710=0xe & regS1 & regS2
 {
-	ac[0,3] = 0;
-	ac[1,1] = 0 != (regS2 & (1 << regS1));
+	ccG = 0; ccE = 0; ccL = 0;
+	ccE = 0 != (regS2 & (1 << regS1));
 }
 
 
@@ -787,7 +810,7 @@ macro dealloc_register_set() {
 # cmpor
 :cmpor fregS1, fregS2 is op2431=0x68 & op0710=0x4 & fregS1 & fregS2
 {
-	ac[0,3] = 0;
+	ccG = 0; ccE = 0; ccL = 0;
 	if (nan(fregS1) || nan(fregS2)) goto inst_next;
 	f_cmp_set_ac(fregS1, fregS2);
 }
@@ -796,7 +819,7 @@ macro dealloc_register_set() {
 # cmporl  8,8
 :cmporl fregS1l, fregS2l is op2431=0x69 & op0710=0x4 & fregS1l & fregS2l
 {
-	ac[0,3] = 0;
+	ccG = 0; ccE = 0; ccL = 0;
 	if (nan(fregS1l) || nan(fregS2l)) goto inst_next;
 	f_cmp_set_ac(fregS1l, fregS2l);
 }
@@ -813,7 +836,7 @@ macro dealloc_register_set() {
 :cmpr fregS1, fregS2 is op2431=0x68 & op0710=0x5 & fregS1 & fregS2
 {
 	#TODO  figure out the difference between cmpor
-	ac[0,3] = 0;
+	ccG = 0; ccE = 0; ccL = 0;
 	if (nan(fregS1) || nan(fregS2)) goto inst_next;
 	f_cmp_set_ac(fregS1, fregS2);
 }
@@ -823,7 +846,7 @@ macro dealloc_register_set() {
 :cmprl fregS1l, fregS2l is op2431=0x69 & op0710=0x5 & fregS1l & fregS2l
 {
 	#TODO  figure out the difference between cmpor
-	ac[0,3] = 0;
+	ccG = 0; ccE = 0; ccL = 0;
 	if (nan(fregS1l) || nan(fregS2l)) goto inst_next;
 	f_cmp_set_ac(fregS1l, fregS2l);
 }
@@ -834,35 +857,35 @@ macro dealloc_register_set() {
 {
 	local length:4 = regSD;
 	local pos:4 = 0;
-	ac[0,3] = 2;
+	ccG = 0; ccE = 1; ccL = 0;
     <next_byte>
 	if (length == pos) goto inst_next;
 	pos = pos + 1;
 	local tmpA:1 = *[ram]:1 (regS1 + pos);
 	local tmpB:1 = *[ram]:1 (regS2 + pos);
 	if (tmpA == tmpB) goto <next_byte>;
-	ac[0,1] = tmpA > tmpB;
-	ac[2,1] = tmpA < tmpB;
+	ccG = tmpA > tmpB;
+	ccL = tmpA < tmpB;
 }
 
 
 # concmpi
 :concmpi regS1, regS2 is op2431=0x5a & op0710=0x3 & regS1 & regS2
 {
-	if (ac[2,1]) goto inst_next;
-	ac[2,1] = 0;
-	ac[1,1] = regS1 s<= regS2;
-	ac[0,1] = regS1 s> regS2;
+	if (ccL) goto inst_next;
+	ccL = 0;
+	ccE = regS1 s<= regS2;
+	ccG = regS1 s> regS2;
 }
 
 
 # concmpo
 :concmpo regS1, regS2 is op2431=0x5a & op0710=0x2 & regS1 & regS2
 {
-	if (ac[2,1]) goto inst_next;
-	ac[2,1] = 0;
-	ac[1,1] = regS1 <= regS2;
-	ac[0,1] = regS1 > regS2;
+	if (ccL) goto inst_next;
+	ccL = 0;
+	ccE = regS1 <= regS2;
+	ccG = regS1 > regS2;
 }
 
 
@@ -969,11 +992,11 @@ macro dealloc_register_set() {
 # daddc
 :daddc regS1, regS2, regSD is op2431=0x64 & op0710=0x2 & regS1 & regS2 & regSD
 {
-	local tmp:4 = (0xf & regS1) + (0xf & regS2) + zext(ac[1,1]);
+	local tmp:4 = (0xf & regS1) + (0xf & regS2) + zext(ccE);
 	regSD = (0xfffffff0 & regS2) | (0xf & tmp);
-	ac[2,1] = 0;
-	ac[1,1] = tmp[4,1];
-	ac[0,1] = 0;
+	ccL = 0;
+	ccE = tmp[4,1];
+	ccG = 0;
 }
 
 
@@ -1018,20 +1041,20 @@ macro dealloc_register_set() {
 :dmovt regS1, regSD is op2431=0x64 & op0710=0x4 & regS1 & regSD
 {
 	regSD = regS1;
-	ac[2,1] = 0;
-	ac[1,1] = (regSD[0,8] < 0x30 && regSD[0,8] > 0x39);
-	ac[0,1] = 0;
+	ccL = 0;
+	ccE = (regSD[0,8] < 0x30 && regSD[0,8] > 0x39);
+	ccG = 0;
 }
 
 
 # dsubc
 :dsubc regS1, regS2, regSD is op2431=0x64 & op0710=0x3 & regS1 & regS2 & regSD
 {
-	local tmp:4 = (0xf & regS2) - (0xf & regS1) - 1 + zext(ac[1,1]);
+	local tmp:4 = (0xf & regS2) - (0xf & regS1) - 1 + zext(ccE);
 	regSD = (0xfffffff0 & regS2) | (0xf & tmp);
-	ac[2,1] = 0;
-	ac[1,1] = tmp[31,1];
-	ac[0,1] = 0;
+	ccL = 0;
+	ccE = tmp[31,1];
+	ccG = 0;
 }
 
 
@@ -1257,8 +1280,10 @@ macro dealloc_register_set() {
 # modac
 :modac regS1, regS2, regSD is op2431=0x64 & op0710=0x5 & regS1 & regS2 & regSD
 {
+	ac[0,1] = ccG; ac[1,1] = ccE; ac[2,1] = ccL;
 	local tmp:4 = ac;
 	ac = (regS2 & regS1) | (ac & ~regS1);
+	ccG = ac[0,1]; ccE = ac[1,1]; ccL = ac[2,1];
 	regSD = tmp;
 }
 
@@ -1587,22 +1612,22 @@ macro dealloc_register_set() {
 {
 	#TODO  this is probably similar to other count leading zero type instructions
 	regSD = 0xffffffff;
-	ac[0,3] = 0;
+	ccG = 0; ccE = 0; ccL = 0;
 	if (regS1 == 0) goto inst_next;
 	regSD = scanbit(regS1);
-	ac[0,3] = 2;
+	ccG = 0; ccE = 1; ccL = 0;
 }
 
 
 # scanbyte
 :scanbyte regS1, regS2 is op2431=0x5a & op0710=0xc & regS1 & regS2
 {
-	ac[0,3] = 0;
+	ccG = 0; ccE = 0; ccL = 0;
 	local code = (regS1[24,8] == regS2[24,8]) ||
 		     (regS1[16,8] == regS2[16,8]) ||
 		     (regS1[8,8] == regS2[8,8]) ||
 		     (regS1[0,8] == regS2[0,8]);
-	ac[1,1] = code;
+	ccE = code;
 }
 
 
@@ -1708,11 +1733,11 @@ macro dealloc_register_set() {
 # spanbit
 :spanbit regS1, regSD is op2431=0x64 & op0710=0x0 & regS1 & regSD
 {
-	ac[0,3] = 0;
+	ccG = 0; ccE = 0; ccL = 0;
 	regSD = 0xffffffff;
 	if (regS1 == 0xffffffff) goto inst_next;
 	regSD = spanbit(regS1);
-	ac[0,3] = 2;
+	ccG = 0; ccE = 1; ccL = 0;
 }
 
 
@@ -1792,10 +1817,11 @@ macro dealloc_register_set() {
 # subc
 :subc regS1, regS2, regSD is op2431=0x5b & op0710=0x2 & regS1 & regS2 & regSD
 {
-	local tmp:4 = zext(ac[1,1]);
-	ac[2,1] = 0;
-	ac[1,1] = ((regS1 - 1) + tmp) > regS2;
-	ac[0,1] = ((regS1 - 1) + tmp) s> regS2;
+	# ccE is the carry/borrow here, not "equal" -- see addc.
+	local tmp:4 = zext(ccE);
+	ccL = 0;
+	ccE = ((regS1 - 1) + tmp) > regS2;
+	ccG = ((regS1 - 1) + tmp) s> regS2;
 	regSD = regS2 + (regS1 - 1) + tmp;
 }
 
@@ -1872,7 +1898,7 @@ macro dealloc_register_set() {
 {
 	#TODO  this might need work
 	regSD = *[ram]:4 regS1;
-	ac[0,3] = 2;
+	ccG = 0; ccE = 1; ccL = 0;
 }
 
 
